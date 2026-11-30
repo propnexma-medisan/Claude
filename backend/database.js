@@ -75,6 +75,20 @@ function initializeDatabase() {
       FOREIGN KEY (copropriete_id) REFERENCES coproprietes(id) ON DELETE CASCADE
     );
 
+    CREATE TABLE IF NOT EXISTS ag_convocations_wa (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      assemblee_id INTEGER NOT NULL,
+      user_id INTEGER NOT NULL,
+      token TEXT NOT NULL UNIQUE,
+      statut TEXT NOT NULL DEFAULT 'En attente',
+      erreur TEXT,
+      sent_at DATETIME,
+      opened_at DATETIME,
+      UNIQUE(assemblee_id, user_id),
+      FOREIGN KEY (assemblee_id) REFERENCES assemblees(id) ON DELETE CASCADE,
+      FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+    );
+
     CREATE TABLE IF NOT EXISTS ag_points (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       assemblee_id INTEGER NOT NULL,

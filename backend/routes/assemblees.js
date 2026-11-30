@@ -5,7 +5,12 @@ const fs = require('fs');
 const db = require('../database');
 const { requireRole } = require('../middleware/auth');
 const { canGestionnaireAccessResidence } = require('../utils/access');
+const crypto = require('crypto');
 const { sendConvocation } = require('../services/email');
+const { sendWhatsAppMessage } = require('../services/chatwoot');
+
+const APP_URL = process.env.APP_URL || 'https://syndicpro.propnex.ma';
+const waRunning = new Set(); // assemblee_id en cours d'envoi WhatsApp
 
 function signatureBase64(signatureUrl) {
   if (!signatureUrl) return null;
@@ -243,6 +248,129 @@ router.post('/:id/convoquer', requireRole('gestionnaire', 'admin'), async (req, 
 
     db.prepare('UPDATE assemblees SET convocations_envoyees = 1 WHERE id = ?').run(req.params.id);
     res.json({ sent, total: copros.length });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// ─── Convocation par WhatsApp (template Meta `convocation_ag`) ───────────────
+
+function fmtFr(dateStr) {
+  const d = new Date(`${String(dateStr).slice(0, 10)}T12:00:00`);
+  return isNaN(d) ? String(dateStr) : d.toLocaleDateString('fr-FR', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' });
+}
+
+async function runWhatsAppConvocations(ag, targets, dateLimite) {
+  try {
+    for (const t of targets) {
+      try {
+        await sendWhatsAppMessage({
+          phone: t.telephone,
+          name: `${t.prenom || ''} ${t.nom || ''}`.trim(),
+          templateName: 'convocation_ag',
+          templateLanguage: 'fr',
+          templateParams: {
+            '1': t.prenom || t.nom || 'Madame, Monsieur',
+            '2': ag.type === 'Extraordinaire' ? 'Extraordinaire' : 'Ordinaire',
+            '3': ag.copropriete_nom || '',
+            '4': fmtFr(ag.date),
+            '5': ag.heure || '',
+            '6': ag.lieu || '',
+            '7': `${APP_URL}/api/ag-public/${t.token}`,
+            '8': dateLimite,
+          },
+        });
+        db.prepare("UPDATE ag_convocations_wa SET statut = 'Envoyé', erreur = NULL, sent_at = CURRENT_TIMESTAMP WHERE id = ?").run(t.wa_id);
+      } catch (e) {
+        console.error('[AG WhatsApp] Échec', t.telephone, e.message);
+        db.prepare("UPDATE ag_convocations_wa SET statut = 'Échec', erreur = ? WHERE id = ?").run(String(e.message).slice(0, 300), t.wa_id);
+      }
+      await new Promise((r) => setTimeout(r, 400)); // éviter le rate limit Chatwoot/Meta
+    }
+    if (db.prepare("SELECT 1 FROM ag_convocations_wa WHERE assemblee_id = ? AND statut = 'Envoyé' LIMIT 1").get(ag.id)) {
+      db.prepare('UPDATE assemblees SET convocations_envoyees = 1 WHERE id = ?').run(ag.id);
+    }
+  } finally {
+    waRunning.delete(ag.id);
+  }
+}
+
+// POST /:id/convoquer-whatsapp — lance l'envoi en arrière-plan (suivi via GET /:id/convocations-whatsapp)
+// Body optionnel : { date_limite_pouvoir: 'YYYY-MM-DD', renvoyer_tous: true }
+// Par défaut, ne cible que les copropriétaires pas encore en statut « Envoyé » (= reprise des échecs).
+router.post('/:id/convoquer-whatsapp', requireRole('gestionnaire', 'admin'), (req, res) => {
+  try {
+    const ag = db.prepare(`
+      SELECT a.*, c.nom as copropriete_nom FROM assemblees a
+      LEFT JOIN coproprietes c ON a.copropriete_id = c.id WHERE a.id = ?
+    `).get(req.params.id);
+    if (!ag) return res.status(404).json({ error: 'Assemblée non trouvée' });
+    if (!checkAccess(req, ag.copropriete_id) || req.user.role === 'copropietaire') {
+      return res.status(403).json({ error: 'Accès refusé' });
+    }
+    if (waRunning.has(ag.id)) return res.status(409).json({ error: 'Un envoi est déjà en cours pour cette AG' });
+    const nbPoints = db.prepare('SELECT COUNT(*) n FROM ag_points WHERE assemblee_id = ?').get(ag.id).n;
+    if (!nbPoints) return res.status(400).json({ error: "Ajoutez au moins un point à l'ordre du jour" });
+
+    const { renvoyer_tous } = req.body || {};
+    let dateLimite = req.body?.date_limite_pouvoir;
+    if (!dateLimite) {
+      const d = new Date(`${String(ag.date).slice(0, 10)}T12:00:00`);
+      d.setDate(d.getDate() - 2);
+      dateLimite = d.toISOString().slice(0, 10);
+    }
+    const dateLimiteFr = fmtFr(dateLimite);
+
+    const copros = db.prepare(`
+      SELECT u.id as user_id, u.nom, u.prenom, u.telephone
+      FROM users u
+      WHERE u.role = 'copropietaire' AND u.copropriete_id = ? AND u.is_active = 1
+    `).all(ag.copropriete_id);
+
+    const targets = [];
+    let sansNumero = 0;
+    for (const c of copros) {
+      let row = db.prepare('SELECT * FROM ag_convocations_wa WHERE assemblee_id = ? AND user_id = ?').get(ag.id, c.user_id);
+      if (!row) {
+        const token = crypto.randomBytes(16).toString('hex');
+        const r = db.prepare("INSERT INTO ag_convocations_wa (assemblee_id, user_id, token, statut) VALUES (?, ?, ?, 'En attente')").run(ag.id, c.user_id, token);
+        row = db.prepare('SELECT * FROM ag_convocations_wa WHERE id = ?').get(r.lastInsertRowid);
+      }
+      if (!c.telephone || !String(c.telephone).trim()) {
+        db.prepare("UPDATE ag_convocations_wa SET statut = 'Sans numéro', erreur = NULL WHERE id = ?").run(row.id);
+        sansNumero++;
+        continue;
+      }
+      if (row.statut === 'Envoyé' && !renvoyer_tous) continue;
+      db.prepare("UPDATE ag_convocations_wa SET statut = 'En attente', erreur = NULL WHERE id = ?").run(row.id);
+      targets.push({ wa_id: row.id, token: row.token, telephone: c.telephone, nom: c.nom, prenom: c.prenom });
+    }
+
+    if (targets.length) {
+      waRunning.add(ag.id);
+      runWhatsAppConvocations(ag, targets, dateLimiteFr).catch((e) => console.error('[AG WhatsApp] run error', e));
+    }
+    res.status(202).json({ total: copros.length, a_envoyer: targets.length, sans_numero: sansNumero });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// GET /:id/convocations-whatsapp — suivi par copropriétaire
+router.get('/:id/convocations-whatsapp', requireRole('gestionnaire', 'admin'), (req, res) => {
+  try {
+    const ag = db.prepare('SELECT id, copropriete_id FROM assemblees WHERE id = ?').get(req.params.id);
+    if (!ag) return res.status(404).json({ error: 'Assemblée non trouvée' });
+    if (!checkAccess(req, ag.copropriete_id)) return res.status(403).json({ error: 'Accès refusé' });
+    const rows = db.prepare(`
+      SELECT w.id, w.statut, w.erreur, w.sent_at, w.opened_at, u.prenom, u.nom, u.telephone, l.numero as lot_numero
+      FROM ag_convocations_wa w
+      JOIN users u ON u.id = w.user_id
+      LEFT JOIN lots l ON l.id = u.lot_id
+      WHERE w.assemblee_id = ?
+      ORDER BY l.numero ASC, u.nom ASC
+    `).all(ag.id);
+    res.json({ running: waRunning.has(ag.id), rows });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }

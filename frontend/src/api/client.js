@@ -113,6 +113,8 @@ export const assemblees = {
   getPoints: (id) => api.get(`/assemblees/${id}/points`),
   createPoint: (id, data) => api.post(`/assemblees/${id}/points`, data),
   convoquer: (id) => api.post(`/assemblees/${id}/convoquer`, {}),
+  convoquerWhatsApp: (id, data = {}) => api.post(`/assemblees/${id}/convoquer-whatsapp`, data),
+  getConvocationsWhatsApp: (id) => api.get(`/assemblees/${id}/convocations-whatsapp`),
   getPresences: (id) => api.get(`/assemblees/${id}/presences`),
   setPresence: (id, data) => api.post(`/assemblees/${id}/presences`, data),
   getPV: (id) => api.getHtml(`/assemblees/${id}/pv`),

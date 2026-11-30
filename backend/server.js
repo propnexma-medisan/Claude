@@ -30,6 +30,9 @@ app.use(express.json());
 const authRouter = require('./routes/auth');
 app.use('/api/auth', authRouter);
 
+// Public — page convocation/pouvoir ouverte depuis le lien WhatsApp (jeton aléatoire)
+app.use('/api/ag-public', require('./routes/agpublic'));
+
 // Health check (public)
 app.get('/api/health', (req, res) => {
   res.json({ status: 'ok', timestamp: new Date().toISOString() });

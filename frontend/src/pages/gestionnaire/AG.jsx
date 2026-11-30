@@ -209,6 +209,118 @@ function PhaseAgenda({ ag, onRefresh }) {
   );
 }
 
+function WhatsAppConvocation({ ag }) {
+  const [data, setData] = useState({ running: false, rows: [] });
+  const [launching, setLaunching] = useState(false);
+  const [info, setInfo] = useState(null);
+  const [error, setError] = useState(null);
+
+  const load = useCallback(async () => {
+    try { setData(await agApi.getConvocationsWhatsApp(ag.id)); } catch (e) { setError(e.message); }
+  }, [ag.id]);
+
+  useEffect(() => { load(); }, [load]);
+  useEffect(() => {
+    if (!data.running) return undefined;
+    const t = setInterval(load, 3000);
+    return () => clearInterval(t);
+  }, [data.running, load]);
+
+  const rows = data.rows || [];
+  const nbEnvoyes = rows.filter(r => r.statut === 'Envoyé').length;
+  const nbEchecs = rows.filter(r => r.statut === 'Échec').length;
+  const nbSansNum = rows.filter(r => r.statut === 'Sans numéro').length;
+  const nbOuverts = rows.filter(r => r.opened_at).length;
+
+  const launch = async (renvoyerTous) => {
+    if (!ag.points?.length) { alert("Ajoutez au moins un point à l'ordre du jour."); return; }
+    const msg = renvoyerTous
+      ? `Renvoyer la convocation WhatsApp à TOUS les copropriétaires de ${ag.copropriete_nom} ?`
+      : `Envoyer la convocation et le pouvoir par WhatsApp aux copropriétaires de ${ag.copropriete_nom} ?`;
+    if (!confirm(msg)) return;
+    setLaunching(true); setError(null); setInfo(null);
+    try {
+      const r = await agApi.convoquerWhatsApp(ag.id, renvoyerTous ? { renvoyer_tous: true } : {});
+      setInfo(`${r.a_envoyer} message(s) en cours d'envoi — ${r.sans_numero} copropriétaire(s) sans numéro.`);
+      await load();
+    } catch (e) { setError(e.message); } finally { setLaunching(false); }
+  };
+
+  const badge = { 'Envoyé': 'bg-green-100 text-green-700', 'Échec': 'bg-red-100 text-red-700', 'Sans numéro': 'bg-amber-100 text-amber-700', 'En attente': 'bg-gray-100 text-gray-600' };
+  const fmtDT = (d) => (d ? new Date(d.replace(' ', 'T') + 'Z').toLocaleString('fr-FR', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' }) : '—');
+
+  return (
+    <div className="border border-gray-200 rounded-xl p-4 space-y-3">
+      <div>
+        <p className="font-semibold text-gray-800">Convocation par WhatsApp</p>
+        <p className="text-xs text-gray-500 mt-0.5">
+          Envoie le template « convocation_ag » avec un lien personnel vers la convocation, l'ordre du jour et le pouvoir pré-rempli.
+          Complément à l'email : conservez une preuve de remise selon votre règlement de copropriété.
+        </p>
+      </div>
+
+      {rows.length > 0 && (
+        <div className="grid grid-cols-4 gap-2 text-center text-xs">
+          <div className="bg-green-50 rounded-lg py-2"><div className="text-lg font-bold text-green-700">{nbEnvoyes}</div>Envoyés</div>
+          <div className="bg-blue-50 rounded-lg py-2"><div className="text-lg font-bold text-blue-700">{nbOuverts}</div>Ouverts</div>
+          <div className="bg-red-50 rounded-lg py-2"><div className="text-lg font-bold text-red-700">{nbEchecs}</div>Échecs</div>
+          <div className="bg-amber-50 rounded-lg py-2"><div className="text-lg font-bold text-amber-700">{nbSansNum}</div>Sans numéro</div>
+        </div>
+      )}
+
+      {info && <p className="text-sm text-green-700">✓ {info}</p>}
+      {error && <p className="text-sm text-red-600">{error}</p>}
+      {data.running && <p className="text-sm text-blue-700">Envoi en cours…</p>}
+
+      <div className="flex gap-2">
+        <button
+          onClick={() => launch(false)}
+          disabled={launching || data.running}
+          className="flex-1 bg-green-600 text-white py-2.5 rounded-xl text-sm font-medium hover:bg-green-700 disabled:opacity-50"
+        >
+          {rows.length ? 'Envoyer aux restants / reprendre les échecs' : 'Envoyer par WhatsApp'}
+        </button>
+        {nbEnvoyes > 0 && (
+          <button
+            onClick={() => launch(true)}
+            disabled={launching || data.running}
+            className="px-4 border border-gray-300 text-gray-700 py-2.5 rounded-xl text-sm hover:bg-gray-50 disabled:opacity-50"
+          >
+            Tout renvoyer
+          </button>
+        )}
+      </div>
+
+      {rows.length > 0 && (
+        <div className="overflow-x-auto">
+          <table className="w-full text-xs">
+            <thead>
+              <tr className="text-left text-gray-500 border-b border-gray-200">
+                <th className="py-1.5 pr-2">Lot</th><th className="py-1.5 pr-2">Copropriétaire</th>
+                <th className="py-1.5 pr-2">Statut</th><th className="py-1.5 pr-2">Envoyé</th><th className="py-1.5">Ouvert</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-gray-100">
+              {rows.map(r => (
+                <tr key={r.id}>
+                  <td className="py-1.5 pr-2 font-mono">{r.lot_numero || '—'}</td>
+                  <td className="py-1.5 pr-2">{r.prenom} {r.nom}</td>
+                  <td className="py-1.5 pr-2">
+                    <span className={`px-2 py-0.5 rounded-full ${badge[r.statut] || badge['En attente']}`}>{r.statut}</span>
+                    {r.erreur && <div className="text-red-500 mt-0.5">{r.erreur}</div>}
+                  </td>
+                  <td className="py-1.5 pr-2">{fmtDT(r.sent_at)}</td>
+                  <td className="py-1.5">{fmtDT(r.opened_at)}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </div>
+  );
+}
+
 // ─── Phase 2 : Convocation ────────────────────────────────────────────────────
 
 function PhaseConvocation({ ag, onRefresh }) {
@@ -293,8 +405,10 @@ function PhaseConvocation({ ag, onRefresh }) {
             <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M3 8l7.89 5.26a2 2 0 002.22 0L21 8M5 19h14a2 2 0 002-2V7a2 2 0 00-2-2H5a2 2 0 00-2 2v10a2 2 0 002 2z" />
           </svg>
         )}
-        {ag.convocations_envoyees ? 'Renvoyer les convocations' : 'Envoyer les convocations'}
+        {ag.convocations_envoyees ? 'Renvoyer les convocations par email' : 'Envoyer les convocations par email'}
       </button>
+
+      <WhatsAppConvocation ag={ag} />
     </div>
   );
 }
